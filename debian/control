@@ -9,7 +9,12 @@ Rules-Requires-Root: no
 
 Package: osmo-banc-perf
 Architecture: all
-Depends: ${misc:Depends}, bash
-Description: GSM bench module perf: latency: real-time kernel, core isolation
- A logical module of the GSM bench, taken out of osmo-operator. Its files are
- installed as they are into /opt/GSM/perf.
+Depends: ${misc:Depends}, bash, python3
+Description: GSM bench module perf: latency: real-time priority, real-time kernel, core isolation
+ banc-rt and its service osmo-banc-perf put the chain of the GSM bench (c54x_exe,
+ QEMU, the bridge, the voice) in SCHED_RR, whoever launched it, keep osmo-bts-trx
+ above it, and demote a real-time thread that never sleeps. Without it, the load
+ of the machine delays the lockstep frames and the speech crackles.
+ .
+ The other files of the module (real-time kernel, isolation) are installed as
+ they are into /opt/GSM/perf.

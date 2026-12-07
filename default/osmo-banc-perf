@@ -1,0 +1,18 @@
+# osmo-banc-perf - real-time priority of the chain of the GSM bench (banc-rt, osmo-banc-perf.service).
+# After a change: sudo systemctl restart osmo-banc-perf
+#
+# The chain (c54x_exe, dspcon, qemu-system-arm, qosmocon, osmocon, the bridge pont/*.py, the voice
+# pont.vsp_audio with pacat/parec) runs in lockstep against an osmo-bts-trx on the wall clock: at
+# nice 0 the load delays frames beyond 4.615 ms and the speech crackles.
+
+# 0: the service does nothing
+BANC_RT=1
+# SCHED_RR priority of the chain (1..49); osmo-bts-trx is kept above it (PRIO + 1 at least)
+BANC_RT_PRIO=2
+# nice when SCHED_RR is refused, and of the threads the guard demotes
+BANC_RT_NICE=-10
+# cpu list for the chain (e.g. 2-5); empty: unchanged
+BANC_RT_CPUS=
+# the guard: a real-time thread above BUSY % of a cpu for DUREE s goes back to SCHED_OTHER
+BANC_RT_GARDE_BUSY=98
+BANC_RT_GARDE_DUREE=5
