@@ -40,6 +40,19 @@
 #   BANC_RT_GARDE_BUSY=98  BANC_RT_GARDE_DUREE=5  (98: the DSP itself runs at 85-90 % of a cpu and
 #                             sleeps between frames; only a thread that never sleeps is aimed at)
 #   BANC_RT_MOTIFS=...        replaces the list of the chain (regexps separated by |)
+#
+# PLACEMENT (2026-12-09, BANC_RT_PLACEMENT=1, the default when the machine has 4 physical cores or more).
+# Measured: the frames of the DSP are late exactly on the speech frames (231/1000 = one per 20 ms), the
+# DSP thread then takes longer than the 4.615 ms frame; sharing its PHYSICAL core with a busy SMT sibling (the
+# QEMU vCPU, the bridge, Firefox) costs it 20-40 %. While the DSP runs, by role, whole physical cores:
+#   BANC_RT_CPU_VCPU   the QEMU vCPU thread (the busiest non-main thread of qemu-system-arm)
+#                      default: the 1st thread of the 2nd physical core, its sibling left EMPTY
+#   BANC_RT_CPU_DSP    the main thread of c54x_exe; default: the 3rd physical core, sibling left EMPTY
+#   BANC_RT_CPU_CHAINE the rest of the chain, the BTS, the voice; default: both threads of the 4th core
+#   BANC_RT_CPU_RESTE  every other thread of the machine (desktop, browser...) and the IRQs
+#                      default: the 1st core and the 5th onwards
+# (6 cores x 2: vCPU 2, DSP 4, chain 6-7, the rest 0-1,8-11). What was moved is given back to every cpu
+# when the DSP stops (and by banc-rt rendre). BANC_RT_IRQ=0: the IRQs are left alone.
 import os, re, sys, time
 
 E = os.environ
@@ -70,6 +83,8 @@ CHAINE = re.compile(MOTIFS)
 BTS    = re.compile(r"(^|/)osmo-bts-trx( |$)")
 VOIX   = re.compile(r"pont\.vsp_audio")
 HZ     = os.sysconf("SC_CLK_TCK")
+DSP    = re.compile(r"(^|/)c54x_exe( |$)")
+QEMU   = re.compile(r"(^|/)qemu-system-arm( |$)")
 POL    = {0: "TS", 1: "FF", 2: "RR", 3: "B", 5: "IDL", 6: "DLN"}
 
 def dire(*a):
@@ -83,11 +98,23 @@ def cpus(liste):
     return s
 
 def cmdline(pid):
+    """The program, not its arguments: argv[0], plus the script or module for an interpreter
+    (python3 pont/pont.py, python3 -m pont.vsp_audio). A shell whose arguments mention c54x_exe is
+    not the DSP."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+            a = [x.decode(errors="replace") for x in f.read().split(b"\0") if x]
     except OSError:
         return ""
+    if not a:
+        return ""
+    if re.fullmatch(r"python[0-9.]*", os.path.basename(a[0])):
+        for i, x in enumerate(a[1:], 1):
+            if x == "-m" and i + 1 < len(a):
+                return a[0] + " -m " + a[i + 1]
+            if not x.startswith("-"):
+                return a[0] + " " + x
+    return a[0]
 
 def stat(pid, tid):
     """(policy, rt_priority, nice, utime+stime, starttime, comm) of a thread, or None."""
@@ -171,6 +198,136 @@ def bts_au_dessus(pids):
                 except OSError as e:
                     dire(f"BTS pid {pid} tid {tid} : {e}")
 
+# -- PLACEMENT ---------------------------------------------------------------------------------
+def coeurs():
+    """The physical cores, in order: [[cpu, sibling...], ...]"""
+    vus, res = set(), []
+    for c in sorted(int(d[3:]) for d in os.listdir("/sys/devices/system/cpu") if re.fullmatch(r"cpu\d+", d)):
+        if c in vus: continue
+        try:
+            with open(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list") as f:
+                sib = sorted(cpus(f.read().strip()))
+        except OSError:
+            sib = [c]
+        vus.update(sib); res.append(sib)
+    return res
+
+def plan():
+    """{role: set of cpus}, or None (placement off or too few cores)."""
+    if E.get("BANC_RT_PLACEMENT", "1").strip() == "0": return None
+    k = coeurs()
+    tous = set().union(*k) if k else set()
+    if len(k) < 4 and not all(E.get(f"BANC_RT_CPU_{r}") for r in ("VCPU", "DSP", "CHAINE", "RESTE")):
+        return None
+    def regle(nom, defaut):
+        v = E.get(f"BANC_RT_CPU_{nom}", "").strip()
+        return (cpus(v) if v else set(defaut)) & tous
+    p = {"VCPU": regle("VCPU", k[1][:1]), "DSP": regle("DSP", k[2][:1]),
+         "CHAINE": regle("CHAINE", k[3]),
+         "RESTE": regle("RESTE", set(k[0]).union(*k[4:]) if len(k) > 4 else k[0])}
+    if not all(p.values()): return None
+    p["TOUS"] = tous
+    return p
+
+PLACES = {}     # tid -> (pid, starttime): the threads this run moved (given back at the end)
+IRQ_AVANT = {}  # irq -> its smp_affinity_list before
+
+def poser(pid, tid, ens):
+    try:
+        if os.sched_getaffinity(tid) != ens:
+            os.sched_setaffinity(tid, ens)
+            st = stat(pid, tid)
+            PLACES[tid] = (pid, st[4] if st else 0)
+    except OSError:
+        pass                            # gone, or a per-cpu thread that refuses
+
+def vcpu(pid):
+    """The vCPU thread of a qemu-system-arm: its busiest thread that is not the main one."""
+    best, t = None, -1
+    for tid in threads(pid):
+        if tid == pid: continue
+        st = stat(pid, tid)
+        if st and st[3] > t: best, t = tid, st[3]
+    return best
+
+def noyau(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            r = f.read().rsplit(")", 1)[1].split()
+        return int(r[6]) & 0x00200000 != 0          # flags: PF_KTHREAD
+    except (OSError, IndexError, ValueError):
+        return True
+
+def irqs(ens):
+    if E.get("BANC_RT_IRQ", "1").strip() == "0": return
+    txt = ",".join(str(c) for c in sorted(ens))
+    for d in os.listdir("/proc/irq"):
+        if not d.isdigit(): continue
+        f = f"/proc/irq/{d}/smp_affinity_list"
+        try:
+            with open(f) as h: avant = h.read().strip()
+            if cpus(avant) <= ens: continue
+            with open(f, "w") as h: h.write(txt)
+            IRQ_AVANT.setdefault(d, avant)
+        except OSError:
+            pass                        # per-cpu or managed IRQs refuse: normal
+
+PASSE = [0]
+
+def placer(chaine, bts, p, premiere=False):
+    """One placement pass. True when a DSP runs (placement active). The chain every second; the
+    rest of the machine (thousands of threads) every 5 s, and at the first pass."""
+    dsps = [pid for pid, c in chaine.items() if DSP.search(c)]
+    if not dsps: return False
+    PASSE[0] += 1
+    roles = {}
+    for pid, c in chaine.items():
+        for tid in threads(pid): roles[tid] = (pid, p["CHAINE"])
+        if DSP.search(c): roles[pid] = (pid, p["DSP"])
+        elif QEMU.search(c):
+            v = vcpu(pid)
+            if v: roles[v] = (pid, p["VCPU"])
+    for pid in bts:
+        for tid in threads(pid): roles[tid] = (pid, p["CHAINE"])
+    for tid, (pid, ens) in roles.items(): poser(pid, tid, ens)
+    if not premiere and PASSE[0] % 5: return True
+    for d in os.listdir("/proc"):
+        if not d.isdigit(): continue
+        pid = int(d)
+        if pid in chaine or pid in bts or noyau(pid): continue
+        for tid in threads(pid):
+            if tid in roles: continue
+            try:
+                if os.sched_getaffinity(tid) & (p["VCPU"] | p["DSP"] | p["CHAINE"]):
+                    poser(pid, tid, p["RESTE"])
+            except OSError:
+                pass
+    irqs(p["RESTE"])
+    return True
+
+def rendre_placement(p):
+    tous = p["TOUS"] if p else set(range(os.cpu_count() or 1))
+    n = 0
+    for tid, (pid, debut) in list(PLACES.items()):
+        st = stat(pid, tid)
+        if st and st[4] == debut:
+            try: os.sched_setaffinity(tid, tous); n += 1
+            except OSError: pass
+    PLACES.clear()
+    for d, avant in IRQ_AVANT.items():
+        try:
+            with open(f"/proc/irq/{d}/smp_affinity_list", "w") as h: h.write(avant)
+        except OSError:
+            pass
+    IRQ_AVANT.clear()
+    return n
+
+def plan_texte(p):
+    if not p: return "placement : non (BANC_RT_PLACEMENT=0 ou moins de 4 coeurs physiques)"
+    f = lambda e: ",".join(str(c) for c in sorted(e))
+    return (f"placement : vCPU {f(p['VCPU'])}  DSP {f(p['DSP'])}  chaine {f(p['CHAINE'])}  "
+            f"reste {f(p['RESTE'])}  (vides : {f(p['TOUS'] - p['VCPU'] - p['DSP'] - p['CHAINE'] - p['RESTE']) or '-'})")
+
 def une_passe(ecartes=frozenset()):
     chaine, bts = cibles()
     n = 0
@@ -196,6 +353,7 @@ def etat():
         print(f"  {pid:>7} {len(threads(pid)):>4}  {', '.join(f'{v}x {k}' for k, v in pol.items()):<22} {c[:90]}")
     print(f"  chaine : SCHED_RR {PRIO} (repli nice {NICE}){', cpus ' + CPUS if CPUS else ''} ; "
           f"BTS au-dessus ; garde {BUSY} % pendant {DUREE} s")
+    print("  " + plan_texte(plan()))
     return 0
 
 def rendre():
@@ -204,12 +362,25 @@ def rendre():
         for tid in threads(pid):
             try: ordinaire(tid, 0)
             except OSError: pass
-    dire(f"{len(chaine)} processus de la chaine rendus a SCHED_OTHER nice 0")
+    tous = set(range(os.cpu_count() or 1))
+    for d in os.listdir("/proc"):
+        if d.isdigit() and not noyau(int(d)):
+            for tid in threads(int(d)):
+                try: os.sched_setaffinity(tid, tous)
+                except OSError: pass
+    dire(f"{len(chaine)} processus de la chaine rendus a SCHED_OTHER nice 0 ; affinites rendues a tous les cpus")
 
 def veille():
     if not ACTIF:
         dire("BANC_RT=0 : rien a faire"); return 0
     dire(f"veille : chaine en SCHED_RR {PRIO} (repli nice {NICE}), garde {BUSY} % / {DUREE} s")
+    p = plan(); place = False
+    dire(plan_texte(p))
+    import signal
+    def fin(*_):
+        if place: dire(f"arret : {rendre_placement(p)} thread(s) rendus a tous les cpus, IRQ rendues")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, fin); signal.signal(signal.SIGINT, fin)
     ecartes, prec, chaud = set(), {}, {}
     connus = set()
     t_prec = time.monotonic()
@@ -239,6 +410,11 @@ def veille():
                             dire(f"GARDE pid {pid} tid {tid} : {e}")
                 prec[cle] = st[3]
         bts_au_dessus(bts)
+        if p:
+            actif = placer(chaine, bts, p, premiere=not place)
+            if actif and not place: dire("DSP lance : " + plan_texte(p))
+            if place and not actif: dire(f"DSP arrete : {rendre_placement(p)} thread(s) rendus a tous les cpus, IRQ rendues")
+            place = actif
         vivants = set(chaine)
         connus &= vivants
         if len(prec) > 4096:            # threads gone
@@ -252,7 +428,9 @@ if __name__ == "__main__":
     a = sys.argv[1] if len(sys.argv) > 1 else ""
     if a in ("-h", "--help"):
         with open(__file__) as f:
-            for l in f.readlines()[1:43]: print(l[2:].rstrip())
+            for l in f.readlines()[1:]:
+                if not l.startswith("#"): break
+                print(l[2:].rstrip())
         sys.exit(0)
     if a == "etat": sys.exit(etat())
     if a == "lancer":
